@@ -1,9 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Mic,
   MicOff,
@@ -64,6 +59,58 @@ const getInitials = (person) => {
   );
 };
 
+async function queryPermissionState(name) {
+  if (!navigator.permissions?.query) return null;
+  try {
+    const status = await navigator.permissions.query({ name });
+    return status.state; // "granted" | "prompt" | "denied"
+  } catch {
+    return null;
+  }
+}
+
+async function getMediaErrorMessage(error, callType) {
+  const name = error?.name || "";
+
+  if (!window.isSecureContext) {
+    return "Microphone and camera require HTTPS or localhost.";
+  }
+
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    const micState = await queryPermissionState("microphone");
+    const camState =
+      callType === "video" ? await queryPermissionState("camera") : null;
+
+    if (micState === "denied" || camState === "denied") {
+      const blockedDevices = [
+        camState === "denied" ? "Camera" : null,
+        micState === "denied" ? "Microphone" : null,
+      ]
+        .filter(Boolean)
+        .join(" and ");
+      return `${blockedDevices || "Media"} permission is blocked in browser/site settings. Allow it in the address bar site settings and reload.`;
+    }
+
+    return "Permission prompt was dismissed or blocked. Please allow microphone/camera access when prompted.";
+  }
+
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return callType === "video"
+      ? "No camera or microphone was found on this device."
+      : "No microphone was found on this device.";
+  }
+
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "Camera or microphone is already in use by another app or tab.";
+  }
+
+  if (name === "OverconstrainedError") {
+    return "Requested camera/microphone constraints are not supported by your device.";
+  }
+
+  return error?.message || "Unable to access microphone or camera.";
+}
+
 export function VideoCallProvider({ children }) {
   const [call, setCall] = useState(null);
   const [callState, setCallState] = useState("idle");
@@ -87,6 +134,36 @@ export function VideoCallProvider({ children }) {
   useEffect(() => {
     callRef.current = call;
   }, [call]);
+
+  const attachStreamsToElements = useCallback(async () => {
+    if (localVideoRef.current && localStreamRef.current) {
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+    }
+
+    if (remoteVideoRef.current && remoteStreamRef.current) {
+      if (remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
+        remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      }
+    }
+
+    if (remoteAudioRef.current && remoteStreamRef.current) {
+      if (remoteAudioRef.current.srcObject !== remoteStreamRef.current) {
+        remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      }
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.volume = 1;
+      try {
+        await remoteAudioRef.current.play();
+        setIsRemoteAudioBlocked(false);
+      } catch (error) {
+        if (error?.name !== "AbortError") {
+          setIsRemoteAudioBlocked(true);
+        }
+      }
+    }
+  }, []);
 
   const stopMedia = useCallback(() => {
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -134,6 +211,13 @@ export function VideoCallProvider({ children }) {
   const playRemoteAudio = useCallback(async () => {
     const audio = remoteAudioRef.current;
     if (!audio) return;
+
+    if (
+      remoteStreamRef.current &&
+      audio.srcObject !== remoteStreamRef.current
+    ) {
+      audio.srcObject = remoteStreamRef.current;
+    }
 
     audio.muted = false;
     audio.volume = 1;
@@ -209,7 +293,9 @@ export function VideoCallProvider({ children }) {
 
         if (!stream) {
           stream = remoteStreamRef.current || new MediaStream();
-          if (!stream.getTracks().some((track) => track.id === event.track.id)) {
+          if (
+            !stream.getTracks().some((track) => track.id === event.track.id)
+          ) {
             stream.addTrack(event.track);
           }
         }
@@ -254,37 +340,47 @@ export function VideoCallProvider({ children }) {
   const getLocalMedia = useCallback(async (callType) => {
     if (localStreamRef.current) return localStreamRef.current;
 
+    if (!window.isSecureContext) {
+      throw new Error("Microphone and camera require HTTPS or localhost.");
+    }
+
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error(
         "Camera and microphone are not available in this browser.",
       );
     }
 
+    const wantVideo = callType === "video";
     let stream;
 
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
-        video: callType === "video",
+        video: wantVideo,
       });
     } catch (error) {
       if (
-        callType !== "video" ||
-        !["NotReadableError", "AbortError"].includes(error.name)
+        wantVideo &&
+        ["NotReadableError", "AbortError", "NotFoundError"].includes(error.name)
       ) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false,
+          });
+          toast.warning(
+            "Camera unavailable or in use. Joining this call with audio only.",
+          );
+        } catch (audioError) {
+          throw audioError;
+        }
+      } else {
         throw error;
       }
-
-      // Some operating systems only allow one browser to own the webcam.
-      // Keep the call usable when testing two accounts on the same computer.
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: false,
-      });
-      toast.warning("Camera is in use. Joining this call with audio only.");
     }
 
     localStreamRef.current = stream;
+    setIsMuted(stream.getAudioTracks().length === 0);
     setIsCameraOff(stream.getVideoTracks().length === 0);
 
     if (localVideoRef.current) {
@@ -321,9 +417,9 @@ export function VideoCallProvider({ children }) {
           globalThis.crypto?.randomUUID?.() ||
           `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         conversationId: conversation.conversationId,
-        targetUserId: conversation.userId,
+        targetUserId: String(conversation.userId),
         peerUser: {
-          _id: conversation.userId,
+          _id: String(conversation.userId),
           firstName: conversation.name?.split(" ")[0],
           lastName: conversation.name?.split(" ").slice(1).join(" "),
           profilePic: conversation.image,
@@ -344,8 +440,6 @@ export function VideoCallProvider({ children }) {
         await peer.setLocalDescription(offer);
         await waitForIceGathering(peer);
 
-        // Keep invitation and offer atomic so an offer cannot arrive before
-        // the receiver has initialized its incoming-call state.
         socket.emit("call:invite", {
           callId: currentCall.callId,
           conversationId: currentCall.conversationId,
@@ -355,12 +449,9 @@ export function VideoCallProvider({ children }) {
         });
       } catch (error) {
         console.error(`Unable to start ${callType} call:`, error);
+        const message = await getMediaErrorMessage(error, callType);
         endCall({ notifyPeer: false });
-        toast.error(
-          error.name === "NotAllowedError"
-            ? `${callType === "video" ? "Camera and microphone" : "Microphone"} permission was denied.`
-            : error.message || "Unable to start the call.",
-        );
+        toast.error(message);
       }
     },
     [createPeerConnection, endCall, getLocalMedia],
@@ -420,8 +511,9 @@ export function VideoCallProvider({ children }) {
       pendingOfferRef.current = null;
     } catch (error) {
       console.error("Unable to accept call:", error);
+      const message = await getMediaErrorMessage(error, currentCall.callType);
       endCall({ notifyPeer: true });
-      toast.error("Unable to accept the call.");
+      toast.error(message || "Unable to accept the call.");
     }
   }, [createPeerConnection, endCall, flushCandidates, getLocalMedia]);
 
@@ -444,11 +536,16 @@ export function VideoCallProvider({ children }) {
         return;
       }
 
+      const callerId = String(
+        payload.callerUserId || payload.caller?._id || "",
+      );
+      if (!callerId) return;
+
       if (callRef.current) {
         socket.emit("call:reject", {
           callId: payload.callId,
           conversationId: payload.conversationId,
-          targetUserId: payload.callerUserId,
+          targetUserId: callerId,
         });
         return;
       }
@@ -456,12 +553,13 @@ export function VideoCallProvider({ children }) {
       const incomingCall = {
         callId: payload.callId,
         conversationId: payload.conversationId,
-        targetUserId: payload.callerUserId,
+        targetUserId: callerId,
         peerUser: payload.caller,
         direction: "incoming",
         callType: payload.callType === "audio" ? "audio" : "video",
       };
 
+      callRef.current = incomingCall;
       pendingOfferRef.current = payload.offer || null;
       pendingCandidatesRef.current =
         earlyCandidatesRef.current.get(payload.callId) || [];
@@ -479,13 +577,11 @@ export function VideoCallProvider({ children }) {
           socket.emit("call:reject", {
             callId: payload.callId,
             conversationId: payload.conversationId,
-            targetUserId: payload.callerUserId,
+            targetUserId: callerId,
           });
           resetCall();
         }
       }, 30000);
-
-      callRef.current = incomingCall;
     };
 
     const handleOffer = async (payload) => {
@@ -618,21 +714,9 @@ export function VideoCallProvider({ children }) {
   }, [endCall, flushCandidates, resetCall]);
 
   useEffect(() => {
-    if (callState === "incoming") return;
-
-    if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
-    }
-
-    if (remoteVideoRef.current && remoteStreamRef.current) {
-      remoteVideoRef.current.srcObject = remoteStreamRef.current;
-    }
-
-    if (remoteAudioRef.current && remoteStreamRef.current) {
-      remoteAudioRef.current.srcObject = remoteStreamRef.current;
-      void playRemoteAudio();
-    }
-  }, [callState, playRemoteAudio]);
+    if (callState === "incoming" || callState === "idle") return;
+    void attachStreamsToElements();
+  }, [callState, attachStreamsToElements]);
 
   const toggleMute = useCallback(() => {
     const track = localStreamRef.current?.getAudioTracks()[0];
@@ -699,6 +783,7 @@ export function VideoCallProvider({ children }) {
     </VideoCallContext.Provider>
   );
 }
+
 function IncomingCall({ call, onAccept, onReject }) {
   const person = call.peerUser;
 
@@ -751,6 +836,7 @@ function IncomingCall({ call, onAccept, onReject }) {
     </div>
   );
 }
+
 function ActiveCall({
   call,
   callState,
@@ -809,12 +895,10 @@ function ActiveCall({
         <div className="flex items-center gap-2">
           {callState === "connected" ? (
             <PhoneCall className="size-4 text-emerald-400" />
+          ) : call.callType === "audio" ? (
+            <PhoneCall className="size-4" />
           ) : (
-            call.callType === "audio" ? (
-              <PhoneCall className="size-4" />
-            ) : (
-              <Video className="size-4" />
-            )
+            <Video className="size-4" />
           )}
           <span>
             {callState === "calling"
